@@ -43,7 +43,7 @@ namespace GitHubDownloader
         public static readonly Color CloseHover = Color.FromArgb(232, 17, 35);
 
         /// <summary>版本号只在这里改，标题和界面都引用它。</summary>
-        public static readonly string Version = "1.6.1";
+        public static readonly string Version = "1.6.2";
 
         public static float Scale = 1f;
         public static string StartUrl;

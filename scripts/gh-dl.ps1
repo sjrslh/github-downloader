@@ -126,6 +126,7 @@ public sealed class GhSegmentedDownloader
     private long total = -1;
     private long completed;
     private int chunkCount;
+    private int nextChunk = -1;   // 工作线程共用游标，避免一块一线程
     private bool[] chunkDone;
     private List<Task> tasks = new List<Task>();
     private SemaphoreSlim gate;
@@ -325,7 +326,8 @@ public sealed class GhSegmentedDownloader
     {
         long start = (long)idx * this.ChunkSize;
         long end = Math.Min(start + this.ChunkSize, this.total) - 1;
-        byte[] buffer = new byte[this.ChunkSize];
+        // 按这一块的实际长度分配，最后一块往往远小于 ChunkSize
+        byte[] buffer = new byte[(int)(end - start + 1)];
         int written = 0;
 
         for (int attempt = 0; attempt <= this.MaxRetry; attempt++)
@@ -378,9 +380,13 @@ public sealed class GhSegmentedDownloader
 
         if (this.RangesSupported && this.Connections > 1)
         {
-            // 自适应分块：总大小很大时把每块放大，避免 4GB 文件产生上千个状态行。
-            long desired = this.total / Math.Max(1, this.Connections * 8);
-            if (desired > this.ChunkSize) { this.ChunkSize = (int)Math.Min(64L * 1024 * 1024, desired); }
+            // 分块要足够细，否则并发会在尾部逐级掉下来：
+            // 25 块 / 16 连接时，最后 9 块只有 9 路，最后 1 块退化成单线程。
+            // 每连接至少 16 块，让尾部剩余量小到几乎无感；同时把上限压到 8MB，
+            // 免得大文件产生过多状态行。
+            long desired = this.total / Math.Max(1, this.Connections * 16);
+            if (desired < 1024 * 1024) { desired = 1024 * 1024; }
+            this.ChunkSize = (int)Math.Min(8L * 1024 * 1024, desired);
 
             // 每个分块都会整块读进内存，所以 连接数 x 块大小 就是峰值内存。
             // 几 GB 的文件如果放任分块放大，16 路并发能吃掉 512MB，这里压到 256MB 上限。
@@ -398,27 +404,36 @@ public sealed class GhSegmentedDownloader
                 if (fs.Length != this.total) { fs.SetLength(this.total); }
             }
 
-            this.gate = new SemaphoreSlim(this.Connections);
-            for (int i = 0; i < this.chunkCount; i++)
+            // 固定 Connections 个工作线程，循环从共享游标里取下一块。
+            // 早先每个分块起一个 LongRunning Task，块变小后线程数会跟着爆炸
+            // （1000 块 = 1000 个线程），所以这里必须改成工作线程池。
+            int pending = 0;
+            for (int i = 0; i < this.chunkCount; i++) { if (!this.chunkDone[i]) { pending++; } }
+
+            int workerCount = Math.Min(this.Connections, pending);
+            if (workerCount < 1) { workerCount = 1; }
+            this.nextChunk = -1;
+
+            for (int w = 0; w < workerCount; w++)
             {
-                if (this.chunkDone[i]) { continue; }
-                int idx = i;
                 this.tasks.Add(Task.Factory.StartNew(delegate()
                 {
-                    this.gate.Wait();
-                    try
+                    while (true)
                     {
                         if (this.aborted) { return; }
-                        this.FetchChunk(idx);
-                    }
-                    catch (Exception ex)
-                    {
-                        this.aborted = true;
-                        if (this.firstError == null) { this.firstError = ex; }
-                    }
-                    finally
-                    {
-                        this.gate.Release();
+                        int idx = Interlocked.Increment(ref this.nextChunk);
+                        if (idx >= this.chunkCount) { return; }
+                        if (this.chunkDone != null && this.chunkDone[idx]) { continue; }
+                        try
+                        {
+                            this.FetchChunk(idx);
+                        }
+                        catch (Exception ex)
+                        {
+                            this.aborted = true;
+                            if (this.firstError == null) { this.firstError = ex; }
+                            return;
+                        }
                     }
                 }, TaskCreationOptions.LongRunning));
             }

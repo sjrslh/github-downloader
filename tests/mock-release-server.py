@@ -1,4 +1,5 @@
 import http.server
+import time
 import socketserver
 import json
 import os
@@ -8,6 +9,9 @@ import sys
 PORT = 8765
 ASSET_SIZE = 20 * 1024 * 1024        # 20 MB，够看出进度和并发
 SECOND_SIZE = 3 * 1024 * 1024
+# 大文件 + 单连接限速：用来暴露多连接分块在尾部的并发衰减
+SLOW_SIZE = 80 * 1024 * 1024
+SLOW_RATE = 4 * 1024 * 1024      # 每连接约 4 MB/s
 
 RELEASE = {
     "tag_name": "v9.9.9",
@@ -29,7 +33,11 @@ SIZES = {
     "/asset/win": ASSET_SIZE,
     "/asset/linux": SECOND_SIZE,
     "/asset/arm": SECOND_SIZE,
+    "/asset/slow": SLOW_SIZE,
 }
+
+# 需要限速的端点：字节/秒
+RATES = {"/asset/slow": SLOW_RATE}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -80,6 +88,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         chunk = b"\x5a" * 65536
         remaining = length
+        rate = RATES.get(path)
         while remaining > 0:
             n = min(len(chunk), remaining)
             try:
@@ -87,6 +96,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 return
             remaining -= n
+            if rate:
+                time.sleep(n / float(rate))
 
     def do_HEAD(self):
         path = self.path.split("?")[0]
